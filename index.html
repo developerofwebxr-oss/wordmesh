@@ -3339,18 +3339,15 @@ document.getElementById("wh-copy").addEventListener("click", async (e) => {
     history.replaceState(null, "", location.pathname);
   } else if (q.get("wcb") === "tip") {
     // Returned from the Superhero app after signing+broadcasting a mobile tip.
-    // ONLY a real th_… hash fires the beam/relay — same gate as desktop; a
-    // missing/garbage hash means it didn't happen. Defer the visual+relay to
-    // after the module finishes evaluating (the tip helpers + relay socket are
-    // declared below and the relay needs a moment to reconnect on this reload).
+    // completeMobileTip decides everything: no hash → cancelled, malformed →
+    // failed, and a well-formed hash still has to be found MINED on chain as
+    // this exact spend before commitProvenTip shows or relays anything. Deferred
+    // so the tip helpers + relay socket (declared below) exist on this reload.
     const th = q.get("th") || "";
     const pend = safeJSON(sessionStorage.getItem("wm_tip_pending"));
     sessionStorage.removeItem("wm_tip_pending");
     history.replaceState(null, "", location.pathname);
-    setTimeout(() => {
-      if (/^th_/.test(th) && pend) completeMobileTip(pend, th);
-      else showTipToast("Tip failed — nothing sent");
-    }, 0);
+    setTimeout(() => completeMobileTip(pend, th), 0);
   } else if (q.get("wcb") === "tipcancel") {
     sessionStorage.removeItem("wm_tip_pending");
     history.replaceState(null, "", location.pathname);
@@ -3523,6 +3520,8 @@ function onTipSendClick() {
   if (tipPrompt._mobileSign && tipPrompt._signTx) {
     const tx = tipPrompt._signTx;
     closeTipPrompt();
+    showTipToast("Signing in Superhero Wallet…", 0); // held until the wallet returns
+    _awaitingMobileSign = true;
     location.href = buildTipDeeplink(tx); // synchronous nav within this gesture
     return;
   }
@@ -3552,7 +3551,7 @@ async function startMobileTip(target) {
   }
   if (tipPrompt._target !== target) return; // user cancelled while we built
   // stash context for the return handler (the page unloads into the app)
-  sessionStorage.setItem("wm_tip_pending", JSON.stringify({ seed: target.seed, name: target.name, amount: TIP_AMOUNT_AE }));
+  sessionStorage.setItem("wm_tip_pending", JSON.stringify({ seed: target.seed, name: target.name, amount: TIP_AMOUNT_AE, from: wallet.address }));
   tipPrompt._signTx = tx; tipPrompt._mobileSign = true;
   tipPromptSend.disabled = false;
   tipPromptSend.textContent = "Open Superhero Wallet →";
@@ -3581,14 +3580,14 @@ async function confirmTip() {
   let txHash = null;
   try {
     if (isMock) {
-      await new Promise((r) => setTimeout(r, 300)); txHash = "th_MOCK_local_only";
+      await new Promise((r) => setTimeout(r, 300)); txHash = MOCK_TX_HASH;
     } else {
       // REAL mainnet 10 AE spend — the Superhero popup MUST appear and the user
       // approve. spend() builds → signs (via the wallet) → broadcasts, resolving
       // with the on-chain tx. If no real th_ hash comes back, it did NOT happen.
       const res = await wallet._sdk.spend(TIP_AMOUNT_AE, target.seed, { denomination: "ae" });
       txHash = (res && (res.hash || res.txHash || (res.tx && res.tx.hash))) || null;
-      if (!/^th_/.test(txHash || "")) throw new Error("no signed transaction hash returned");
+      if (!isRealTxHash(txHash)) throw new Error("no signed transaction hash returned");
     }
   } catch (e) {
     console.warn("[tip] NOT sent (no signed tx):", e && e.message || e);
@@ -3596,36 +3595,108 @@ async function confirmTip() {
     return;
   }
 
-  // Only past this point — a genuinely signed + broadcast tx — do we show it.
-  fireTipBeam(myBodyPos(), avatarBodyPos(target.group));
-  showTipToast("Sent " + TIP_AMOUNT_AE + " AE to " + shortName(target.name, 16) + " ✓");
+  // spend() only resolves after the node reports the tx mined (aepp-sdk
+  // sendTransaction waitMined=true), so this hash is already chain-proven.
+  commitProvenTip({ txHash, seed: target.seed, name: target.name, amount: TIP_AMOUNT_AE, group: target.group, mock: isMock });
+}
+
+/* NEVER FABRICATE A TRANSFER. commitProvenTip is the ONLY code that draws a tip
+   beam, shows "Sent ✓" or relays a tip. Callers must hand it a PROVEN tx:
+   desktop — spend() resolved (mined); mobile — verifyTipOnChain() found it mined
+   as this exact spend. Mock tips are local-only and never relay. */
+const TH_HASH_RE = /^th_[1-9A-HJ-NP-Za-km-z]{45,52}$/; // base58check of a 32-byte hash
+const isRealTxHash = (h) => typeof h === "string" && TH_HASH_RE.test(h);
+const MOCK_TX_HASH = "th_MOCK_local_only";
+function commitProvenTip({ txHash, seed, name, amount, group = null, mock = false }) {
+  if (mock ? txHash !== MOCK_TX_HASH : !isRealTxHash(txHash)) {
+    console.warn("[tip] refused to commit an unproven tip:", txHash);
+    return false;
+  }
+  if (!mock) { // exactly once per tx, even across a reload/back-navigation of the callback URL
+    const done = safeJSON(sessionStorage.getItem("wm_tips_committed")) || [];
+    if (done.includes(txHash)) return false;
+    sessionStorage.setItem("wm_tips_committed", JSON.stringify(done.concat(txHash).slice(-20)));
+  }
+  showTipToast("Sent " + amount + " AE to " + shortName(name, 16) + " ✓");
+  const beamTo = (g) => fireTipBeam(myBodyPos(), avatarBodyPos(g));
+  if (group) beamTo(group);
+  else { // mobile return: presence re-renders the target avatar a moment after the reload
+    let btries = 0;
+    const biv = setInterval(() => {
+      let g = null;
+      for (const e of remoteAvatars.values()) if (e.seed === seed) g = e.group;
+      if (g) { beamTo(g); clearInterval(biv); }
+      else if (++btries > 40) clearInterval(biv); // ~6s
+    }, 150);
+  }
   // Relay ONLY for REAL tips. A mock tip must never fire a beam on someone
   // else's screen — that would be a fabricated event in a shared space.
-  if (!isMock && relaySocket && relaySocket.readyState === 1)
-    relaySocket.send(JSON.stringify({ t: "tip", th: txHash })); // relay derives from/to/amount from the chain
-}
-// Return path for a mobile tip: a real th_ hash came back from the app. Relay so
-// the recipient + onlookers draw the beam (the relay reconnects on this reload,
-// so retry until it's open), and draw our own beam once the target avatar is
-// re-rendered by presence (also may lag the reload). Best-effort visuals; the
-// on-chain tx already happened, and the receiver's beam comes via the relay.
-function completeMobileTip(pend, txHash) {
-  showTipToast("Sent " + pend.amount + " AE to " + shortName(pend.name, 16) + " ✓");
+  if (mock) return true;
+  const msg = JSON.stringify({ t: "tip", th: txHash }); // relay derives from/to/amount from the chain
   let rtries = 0;
-  const riv = setInterval(() => {
-    if (relaySocket && relaySocket.readyState === 1) {
-      relaySocket.send(JSON.stringify({ t: "tip", th: txHash })); // relay derives from/to/amount from the chain
-      clearInterval(riv);
-    } else if (++rtries > 40) clearInterval(riv); // ~6s
+  const riv = setInterval(() => { // the relay may still be reconnecting after the reload
+    if (relaySocket && relaySocket.readyState === 1) { relaySocket.send(msg); clearInterval(riv); }
+    else if (++rtries > 40) clearInterval(riv); // ~6s
   }, 150);
-  let btries = 0;
-  const biv = setInterval(() => {
-    let g = null;
-    for (const e of remoteAvatars.values()) if (e.seed === pend.seed) g = e.group;
-    if (g) { fireTipBeam(myBodyPos(), avatarBodyPos(g)); clearInterval(biv); }
-    else if (++btries > 40) clearInterval(biv);
-  }, 150);
+  return true;
 }
+
+// Mobile's equivalent of desktop's waitMined: the wallet only hands back a hash
+// string, so look it up on the node and require it MINED, as a SpendTx of exactly
+// this tip (sender, recipient, amount). → "mined" | "mismatch" | "invalid" |
+// "notfound" | "pending" (in mempool, not mined before the timeout).
+const TIP_CONFIRM_TIMEOUT_MS = 90000, TIP_CONFIRM_POLL_MS = 3000;
+async function verifyTipOnChain(txHash, pend) {
+  const deadline = Date.now() + TIP_CONFIRM_TIMEOUT_MS;
+  const wantAettos = (BigInt(pend.amount) * 10n ** 18n).toString();
+  let seen = false;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${AE_MAINNET}/v3/transactions/${encodeURIComponent(txHash)}`, { cache: "no-store" });
+      if (r.status === 400) return "invalid";
+      if (r.ok) {
+        const raw = await r.text();
+        const j = JSON.parse(raw), t = j.tx || {};
+        const aettos = (raw.match(/"amount":\s*(\d+)/) || [])[1]; // from the raw text: 1e19 aettos is past 2^53
+        if (j.hash !== txHash || t.type !== "SpendTx" || t.recipient_id !== pend.seed ||
+            (pend.from && t.sender_id !== pend.from) || aettos !== wantAettos) return "mismatch";
+        seen = true;
+        if (j.block_height > 0) return "mined"; // -1 = still in the mempool
+      } // 404 = not propagated yet (or never broadcast) — keep polling
+    } catch { /* network blip — keep polling */ }
+    await new Promise((res) => setTimeout(res, TIP_CONFIRM_POLL_MS));
+  }
+  return seen ? "pending" : "notfound";
+}
+
+// Return path for a mobile tip (?wcb=tip&th=…). Nothing visual or networked
+// happens until the hash is proven on chain.
+async function completeMobileTip(pend, txHash) {
+  if (!txHash) { showTipToast("Tip cancelled — nothing sent"); return "cancelled"; }
+  if (!pend || !isRealTxHash(txHash)) { showTipToast("Tip failed — nothing sent"); return "failed"; }
+  showTipToast("Confirming on chain…", 0);
+  const v = await verifyTipOnChain(txHash, pend);
+  if (v === "mined") {
+    if (commitProvenTip({ txHash, seed: pend.seed, name: pend.name, amount: pend.amount })) return "sent";
+    showTipToast("Tip already shown"); // same hash processed before — never twice
+    return "duplicate";
+  }
+  if (v === "pending") { showTipToast("Still pending on chain — not shown yet"); return "pending"; }
+  showTipToast("Tip failed — " + (v === "mismatch" ? "transaction doesn't match this tip" : "transaction not found on chain"));
+  return "failed";
+}
+// Mobile: we left for the wallet app but came back to THIS page without its
+// callback (a callback reloads the page, clearing this flag) — so no hash reached
+// us. Don't leave "Signing…" up, and don't claim anything was sent.
+let _awaitingMobileSign = false;
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !_awaitingMobileSign) return;
+  setTimeout(() => {
+    if (!_awaitingMobileSign || document.visibilityState !== "visible") return;
+    _awaitingMobileSign = false;
+    showTipToast("Tip cancelled — no transaction returned");
+  }, 1500); // grace for a callback navigation already landing in this tab
+});
 function onTipEvent(from, to, amount) {
   const mySeed = presenceIdentity().seed;
   let fromPos = null, toPos = null;
@@ -3687,13 +3758,14 @@ function updateTipBeams(dt) {
   }
 }
 let _tipToastTimer = null;
-function showTipToast(text) {
+function showTipToast(text, holdMs = 3200) { // holdMs 0 = stay until the next toast
   tipToast.textContent = text; tipToast.classList.add("show");
-  clearTimeout(_tipToastTimer); _tipToastTimer = setTimeout(() => tipToast.classList.remove("show"), 3200);
+  clearTimeout(_tipToastTimer);
+  if (holdMs) _tipToastTimer = setTimeout(() => tipToast.classList.remove("show"), holdMs);
 }
 tipPromptSend.addEventListener("click", onTipSendClick);
 tipPromptCancel.addEventListener("click", closeTipPrompt);
-window.__wm = { scene, camera, renderer, nodeMesh, nodeData, rig, composer, edgeLines, THREE, source, dataMode, pulses, flareNodeReplay, onDataEvent, labelPool, leaderGeo, mouseNDC, get hoveredNodeIndex() { return hoveredNodeIndex; }, get selectedNodeIndex() { return selectedNodeIndex; }, get dragging() { return dragging; }, get pointerLocked() { return pointerLocked; }, get yaw() { return yaw; }, get pitch() { return pitch; }, get dragPointerId() { return dragPointerId; }, setYaw: (v) => { yaw = v; }, setJoyVec: (x, y) => { joyVec = { x, y }; }, panelMesh, panelLeaderGeo, statusChip, controllerRays, raycaster, selectFromRay, selectNode, get panelNodeIndex() { return panelNodeIndex; }, get panelHistory() { return panelHistory; }, badgeEl, connectDataSource, setConnectionState, get words() { return words; }, searchButtonMesh, searchGroup, searchPanelMesh, keyboardMesh, KEYBOARD_LAYOUT, toggleSearch, openSearch, closeSearch, pressKey, handleSelectRay, selectSearchResult, computeSearchMatches, get searchOpen() { return searchOpen; }, get searchQuery() { return searchQuery; }, get searchMatches() { return searchMatches; }, get teleportAnim() { return teleportAnim; }, addLiveToken, get nodeBySale() { return nodeBySale; }, get activeToastCount() { return _activeToasts.length; }, pollVRControllers, updateVRHover, readStick, controllerLasers, get vrReticle() { return vrReticle; }, get vrHoverIndex() { return vrHoverIndex; }, get flyMode() { return flyMode; }, __testSetSession: (s) => { currentSession = s; }, shortName, buildConnectDeeplink, __testSetRelay: (o) => { relaySocket = o; }, get isMobileDevice() { return isMobileDevice; }, buildTipDeeplink, buildUnsignedTip, startMobileTip, completeMobileTip, onTipSendClick, get tipPromptState() { return { visible: tipPrompt.classList.contains("show"), sendText: tipPromptSend.textContent, sub: tipPromptSub.textContent, mobileSign: !!tipPrompt._mobileSign, hasSignTx: !!tipPrompt._signTx }; }, wallet, makeAvatar, drawKeyface, get localAvatar() { return localAvatar; }, btnWallet, identityChip, get remoteCount() { return remoteAvatars.size; }, get remoteAvatars() { return remoteAvatars; }, RELAY_URL, get relayReady() { return !!relaySocket && relaySocket.readyState === 1; }, openTipPrompt, confirmTip, get tipBeamCount() { return _tipBeams.length; }, get tipToast() { return { text: tipToast.textContent, shown: tipToast.classList.contains("show") }; }, TIP_AMOUNT_AE };
+window.__wm = { scene, camera, renderer, nodeMesh, nodeData, rig, composer, edgeLines, THREE, source, dataMode, pulses, flareNodeReplay, onDataEvent, labelPool, leaderGeo, mouseNDC, get hoveredNodeIndex() { return hoveredNodeIndex; }, get selectedNodeIndex() { return selectedNodeIndex; }, get dragging() { return dragging; }, get pointerLocked() { return pointerLocked; }, get yaw() { return yaw; }, get pitch() { return pitch; }, get dragPointerId() { return dragPointerId; }, setYaw: (v) => { yaw = v; }, setJoyVec: (x, y) => { joyVec = { x, y }; }, panelMesh, panelLeaderGeo, statusChip, controllerRays, raycaster, selectFromRay, selectNode, get panelNodeIndex() { return panelNodeIndex; }, get panelHistory() { return panelHistory; }, badgeEl, connectDataSource, setConnectionState, get words() { return words; }, searchButtonMesh, searchGroup, searchPanelMesh, keyboardMesh, KEYBOARD_LAYOUT, toggleSearch, openSearch, closeSearch, pressKey, handleSelectRay, selectSearchResult, computeSearchMatches, get searchOpen() { return searchOpen; }, get searchQuery() { return searchQuery; }, get searchMatches() { return searchMatches; }, get teleportAnim() { return teleportAnim; }, addLiveToken, get nodeBySale() { return nodeBySale; }, get activeToastCount() { return _activeToasts.length; }, pollVRControllers, updateVRHover, readStick, controllerLasers, get vrReticle() { return vrReticle; }, get vrHoverIndex() { return vrHoverIndex; }, get flyMode() { return flyMode; }, __testSetSession: (s) => { currentSession = s; }, shortName, buildConnectDeeplink, __testSetRelay: (o) => { relaySocket = o; }, get isMobileDevice() { return isMobileDevice; }, buildTipDeeplink, buildUnsignedTip, startMobileTip, completeMobileTip, onTipSendClick, commitProvenTip, verifyTipOnChain, isRealTxHash, get awaitingMobileSign() { return _awaitingMobileSign; }, get tipPromptState() { return { visible: tipPrompt.classList.contains("show"), sendText: tipPromptSend.textContent, sub: tipPromptSub.textContent, mobileSign: !!tipPrompt._mobileSign, hasSignTx: !!tipPrompt._signTx }; }, wallet, makeAvatar, drawKeyface, get localAvatar() { return localAvatar; }, btnWallet, identityChip, get remoteCount() { return remoteAvatars.size; }, get remoteAvatars() { return remoteAvatars; }, RELAY_URL, get relayReady() { return !!relaySocket && relaySocket.readyState === 1; }, openTipPrompt, confirmTip, get tipBeamCount() { return _tipBeams.length; }, get tipToast() { return { text: tipToast.textContent, shown: tipToast.classList.contains("show") }; }, TIP_AMOUNT_AE };
 </script>
 </body>
 </html>
