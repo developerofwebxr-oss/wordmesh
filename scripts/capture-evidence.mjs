@@ -10,7 +10,7 @@
 // Label defaults to the git tag on HEAD, else the short sha.
 //
 // OUTPUT NEVER GOES INTO THIS (PUBLIC) REPO. It goes to the private evidence
-// vault — $EVIDENCE_VAULT, default ~/dev/_private/evidence (a git repo whose
+// vault — $EVIDENCE_VAULT, default ~/devxr/_private/evidence (a git repo whose
 // remote must be PRIVATE) — under wordmesh/<label>/: the PNGs, manifest.json,
 // DEVICE/README.md, plus a newest-first section in wordmesh/INDEX.md. The run
 // then commits that folder in the vault and pushes it, but only after `gh`
@@ -34,7 +34,7 @@ import { tmpdir, homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const VAULT = process.env.EVIDENCE_VAULT || join(homedir(), "dev", "_private", "evidence");
+const VAULT = process.env.EVIDENCE_VAULT || join(homedir(), "devxr", "_private", "evidence");
 const EVIDENCE = join(VAULT, "wordmesh");
 const PORT = Number(process.env.EVIDENCE_PORT) || 8931;
 const SEED = 20260914;
